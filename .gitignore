@@ -1,0 +1,34 @@
+# Visual Studio caches and local preferences
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.VC.opendb
+*.aps
+ipch/
+
+# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+Win32/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.tlog
+*.log
+*.exe
+*.dll
+*.lib
+*.exp
+*.res
+
+# Resource compiler temporary file
+/Client/ClientMfc/RCa06668

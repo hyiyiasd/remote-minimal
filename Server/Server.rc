@@ -1,0 +1,12 @@
+﻿#pragma code_page(65001)
+#include "resource.h"
+#include <afxres.h>
+
+// 锁屏窗口在 LockThread 中扩展到整个主屏幕，退出后恢复鼠标和任务栏。
+IDD_DIALOG_INFO DIALOGEX 0, 0, 360, 180
+STYLE DS_SETFONT | WS_POPUP
+FONT 16, "Microsoft YaHei"
+BEGIN
+    CTEXT "远程锁屏", -1, 10, 55, 340, 25
+    CTEXT "可远程解锁，或在本地按 Esc / A 退出", -1, 10, 95, 340, 20
+END

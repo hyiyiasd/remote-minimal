@@ -1,0 +1,15 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Folder Name="/Client/">
+    <Project Path="Client/Client.vcxproj" Id="54eeef46-41dd-4d28-9556-d5d94ec99727" />
+    <Project Path="Client/ClientMfc/ClientMfc.vcxproj" Id="7990f0fc-5025-dd4a-43ad-dad86a47a50b" />
+  </Folder>
+  <Folder Name="/Common/">
+    <File Path="Common/Packet.h" />
+    <File Path="Common/WinUtil.h" />
+  </Folder>
+  <Project Path="Server/Server.vcxproj" Id="27b1dfd3-51d3-4ca9-b648-95436e3db40a" />
+</Solution>
