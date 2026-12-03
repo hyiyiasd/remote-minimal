@@ -46,9 +46,11 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="CheckConnection.cpp" />
+    <ClCompile Include="..\Common\Tls.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CheckConnection.h" />
+    <ClInclude Include="..\Common\Tls.h" />
     <ClInclude Include="..\Common\Packet.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

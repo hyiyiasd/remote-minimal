@@ -1,8 +1,10 @@
 ﻿#include "CheckConnection.h"
+#include "../Common/Tls.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <memory>
+#include <algorithm>
 
 #include "../Common/Packet.h"
 
@@ -53,8 +55,55 @@ bool SendAll(SOCKET socket, const std::string& bytes) {
     return true;
 }
 
+class SecureConnection
+{
+public:
+    SecureConnection(SOCKET socket, const std::string& endpoint)
+        : socket_(socket), tls_(std::make_shared<TransportTls::Credentials>(false), false)
+    {
+        std::string outgoing, plain;
+        tls_.Feed(nullptr, 0, outgoing, plain);
+        if (!SendAll(socket_, outgoing)) throw std::runtime_error("TLS handshake send failed");
+        while (!tls_.Ready())
+        {
+            char bytes[64 * 1024];
+            const auto count = recv(socket_, bytes, sizeof(bytes), 0);
+            if (count <= 0) throw std::runtime_error("TLS handshake receive failed");
+            outgoing.clear();
+            tls_.Feed(bytes, count, outgoing, plain);
+            if (!outgoing.empty() && !SendAll(socket_, outgoing))
+                throw std::runtime_error("TLS handshake send failed");
+        }
+        if (!TransportTls::IsPinned(endpoint, tls_.PeerFingerprint()))
+            throw std::runtime_error("TLS certificate is not pinned");
+        pending_ = std::move(plain);
+    }
+
+    bool Send(const std::string& bytes) { return SendAll(socket_, tls_.Encrypt(bytes)); }
+    int Read(char* buffer, std::size_t size)
+    {
+        while (pending_.empty())
+        {
+            char bytes[64 * 1024];
+            const auto count = recv(socket_, bytes, sizeof(bytes), 0);
+            if (count <= 0) return count;
+            std::string outgoing;
+            tls_.Feed(bytes, count, outgoing, pending_);
+            if (!outgoing.empty() && !SendAll(socket_, outgoing)) return SOCKET_ERROR;
+        }
+        const auto length = (std::min)(size, pending_.size());
+        std::copy_n(pending_.data(), length, buffer);
+        pending_.erase(0, length);
+        return static_cast<int>(length);
+    }
+private:
+    SOCKET socket_;
+    TransportTls::Channel tls_;
+    std::string pending_;
+};
+
 // 控制台入口接收并解析回包，检查 Error/End，返回本次请求的状态。
-ConnectionResult ReceiveResponse(SOCKET socket, std::uint16_t command, std::uint32_t timeoutMs) {
+ConnectionResult ReceiveResponse(SecureConnection& connection, std::uint16_t command, std::uint32_t timeoutMs) {
     std::string buffer;
     char chunk[64 * 1024];
     bool gotResponse = false;
@@ -96,7 +145,7 @@ ConnectionResult ReceiveResponse(SOCKET socket, std::uint16_t command, std::uint
         }
 
         // 缓冲区里的包还不完整，再向 socket 收一段字节。
-        const int received = ::recv(socket, chunk, sizeof(chunk), 0);
+        const int received = connection.Read(chunk, sizeof(chunk));
         if (received == 0) {
             return {ConnectionStatus::Disconnected,
                     std::wstring(L"对端断开，没等到 End（收到过业务包：") +
@@ -127,7 +176,7 @@ ConnectionResult SendEmptyRequest(const std::string& ip, std::uint16_t port,
     return SendRequest(ip, port, CPacket(command), timeoutMs);
 }
 
-// 控制台的一次短连接收发过程，MFC 的完整业务过程集中在 CClientSocket::Process。
+// 控制台的一次短连接收发过程，用于连接检测及协议验证。
 ConnectionResult SendRequest(const std::string& ip, std::uint16_t port,const CPacket& request, std::uint32_t timeoutMs) {
     WSADATA wsa{};
     const int startupError = ::WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -136,19 +185,22 @@ ConnectionResult SendRequest(const std::string& ip, std::uint16_t port,const CPa
     }
     const WinsockCleanup winsock;
 
-    const SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    addrinfo* resolved = nullptr;
+    if (::getaddrinfo(ip.c_str(), std::to_string(port).c_str(), &hints, &resolved) || !resolved)
+        return {ConnectionStatus::ConnectionError, L"请输入有效的 IPv4 或 IPv6 地址"};
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> address(resolved, &freeaddrinfo);
+    const SOCKET socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
     if (socket == INVALID_SOCKET) {
         return WindowsFailure(ConnectionStatus::ConnectionError, L"socket 失败", ::WSAGetLastError());
     }
     const SocketCleanup connection{socket};
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = ::htons(port);
-    if (::InetPtonA(AF_INET, ip.c_str(), &address.sin_addr) != 1) {
-        return {ConnectionStatus::ConnectionError, L"IP 格式不对，请输入 IPv4 地址"};
-    }
-    if (::connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
+    if (::connect(socket, address->ai_addr, static_cast<int>(address->ai_addrlen)) == SOCKET_ERROR) {
         return WindowsFailure(ConnectionStatus::ConnectionError, L"连不上", ::WSAGetLastError());
     }
 
@@ -157,11 +209,15 @@ ConnectionResult SendRequest(const std::string& ip, std::uint16_t port,const CPa
                      sizeof(receiveTimeout)) == SOCKET_ERROR) {
         return WindowsFailure(ConnectionStatus::ConnectionError, L"设置接收超时失败", ::WSAGetLastError());
     }
-    if (!SendAll(socket, request.Data())) {
-        return WindowsFailure(ConnectionStatus::ConnectionError, L"发送失败", ::WSAGetLastError());
+    try {
+        SecureConnection secure(socket, ip + ":" + std::to_string(port));
+        if (!secure.Send(request.Data()))
+            return WindowsFailure(ConnectionStatus::ConnectionError, L"加密发送失败", ::WSAGetLastError());
+        auto result = ReceiveResponse(secure, request.sCmd, timeoutMs);
+        if (result.status == ConnectionStatus::Ok) ::shutdown(socket, SD_BOTH);
+        return result;
     }
-
-    auto result = ReceiveResponse(socket, request.sCmd, timeoutMs);
-    if (result.status == ConnectionStatus::Ok) ::shutdown(socket, SD_BOTH);
-    return result;
+    catch (const std::exception&) {
+        return {ConnectionStatus::ConnectionError, L"TLS 连接失败，请先通过 Qt 检测连接并确认设备证书"};
+    }
 }

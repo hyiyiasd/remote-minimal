@@ -17,11 +17,13 @@
     <ClCompile Include="CheckConnection.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="..\Common\Tls.cpp"><Filter>源文件</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CheckConnection.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="..\Common\Tls.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="..\Common\Packet.h">
       <Filter>头文件</Filter>
     </ClInclude>

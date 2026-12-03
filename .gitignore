@@ -32,3 +32,17 @@ Win32/
 
 # Resource compiler temporary file
 /Client/ClientMfc/RCa06668
+
+# Android is maintained in its own repository at this local path.
+/AndroidClient/
+
+# Local credentials and private signing material
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+*.pem

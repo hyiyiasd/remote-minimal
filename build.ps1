@@ -19,7 +19,7 @@ $bat = @(
     "call `"$vcvars`" >nul || exit /b 1",
     "cd /d `"$root`" || exit /b 1",
     "msbuild Server\Server.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:OutDir=..\bin\ /p:IntDir=..\obj\Server\ || exit /b 2",
-    "cl $flags /Fe:bin\Client.exe /Fo:obj\ Client\main.cpp Client\CheckConnection.cpp ws2_32.lib || exit /b 3",
+    "cl $flags /Fe:bin\Client.exe /Fo:obj\ Client\main.cpp Client\CheckConnection.cpp Common\Tls.cpp ws2_32.lib || exit /b 3",
     'exit /b 0'
 )
 $batPath = Join-Path $obj 'build.bat'

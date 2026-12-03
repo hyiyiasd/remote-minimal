@@ -5,18 +5,35 @@
 #include "../Common/WinUtil.h"
 #include <chrono>
 #include <cstdio>
+#include <charconv>
 #pragma comment(lib, "Ws2_32.lib")
 
 
 EdoyunServer::EdoyunServer(const std::string& ip, unsigned short port)//构造函数 创建对象直接生成 ip port
 {
-    address_.sin_family = AF_INET;
-    address_.sin_port = ::htons(port);
-
-    const int result = ::InetPtonA(AF_INET, ip.c_str(), &address_.sin_addr);
-    if (result != 1) {
-        throw std::invalid_argument("invalid bind address");
+    auto* ipv4 = reinterpret_cast<sockaddr_in*>(&address_);
+    if (::InetPtonA(AF_INET, ip.c_str(), &ipv4->sin_addr) == 1) {
+        ipv4->sin_family = AF_INET;
+        ipv4->sin_port = ::htons(port);
+        addressLength_ = sizeof(sockaddr_in);
+        return;
     }
+    address_ = {};
+    auto* ipv6 = reinterpret_cast<sockaddr_in6*>(&address_);
+    const auto scope = ip.find('%');
+    const auto host = ip.substr(0, scope);
+    if (::InetPtonA(AF_INET6, host.c_str(), &ipv6->sin6_addr) != 1)
+        throw std::invalid_argument("invalid IPv4 or IPv6 bind address");
+    if (scope != std::string::npos) {
+        unsigned long index = 0;
+        const auto result = std::from_chars(ip.data() + scope + 1, ip.data() + ip.size(), index);
+        if (result.ec != std::errc{} || result.ptr != ip.data() + ip.size() || index == 0)
+            throw std::invalid_argument("IPv6 scope must be a positive numeric interface index");
+        ipv6->sin6_scope_id = index;
+    }
+    ipv6->sin6_family = AF_INET6;
+    ipv6->sin6_port = ::htons(port);
+    addressLength_ = sizeof(sockaddr_in6);
 }
 
 EdoyunServer::~EdoyunServer()
@@ -40,7 +57,7 @@ bool EdoyunServer::StartService()//初始化套接字环境
     wsa_ = true;
 
     listener_ = ::WSASocketW(//创建监听用的套接字
-        AF_INET,
+        address_.ss_family,
         SOCK_STREAM,
         IPPROTO_TCP,
         nullptr,
@@ -53,13 +70,25 @@ bool EdoyunServer::StartService()//初始化套接字环境
         return false;
     }
 
-    const int bindResult = ::bind(listener_,reinterpret_cast<const sockaddr*>(&address_),sizeof(address_));//绑定地址开始监听
+    // A wildcard IPv6 listener also accepts IPv4-mapped connections.
+    const BOOL exclusive = TRUE;
+    DWORD ipv6Only = 0;
+    const bool configured =
+        ::setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == 0 &&
+        (address_.ss_family != AF_INET6 ||
+        ::setsockopt(listener_, IPPROTO_IPV6, IPV6_V6ONLY,
+                     reinterpret_cast<const char*>(&ipv6Only), sizeof(ipv6Only)) == 0);
+    const int bindResult = configured ?
+        ::bind(listener_, reinterpret_cast<const sockaddr*>(&address_), addressLength_) : SOCKET_ERROR;
 
     if (bindResult == SOCKET_ERROR || ::listen(listener_, SOMAXCONN) == SOCKET_ERROR) {//错误处理
         // 必须在关闭 socket 前取得错误码，例如 10013 表示端口被系统限制使用。
         const int listenError = ::WSAGetLastError();
         std::printf("[服务端] 绑定或监听端口 %u 失败，Winsock 错误码 %d。\n",
-            static_cast<unsigned>(::ntohs(address_.sin_port)), listenError);
+            static_cast<unsigned>(::ntohs(address_.ss_family == AF_INET ?
+                reinterpret_cast<const sockaddr_in*>(&address_)->sin_port :
+                reinterpret_cast<const sockaddr_in6*>(&address_)->sin6_port)), listenError);
         ::closesocket(listener_);
         listener_ = INVALID_SOCKET;
         ::WSACleanup();
@@ -116,6 +145,7 @@ bool EdoyunServer::StartService()//初始化套接字环境
     running_ = true;
 
     try {
+        tls_ = std::make_shared<TransportTls::Credentials>(true);
         // 启动两条 IOCP 工作线程。
         for (unsigned int i = 0; i < 2; ++i) {
             workers_.emplace_back([this] {
@@ -160,8 +190,6 @@ bool EdoyunServer::StartService()//初始化套接字环境
                     client->Close();
                 }
 
-                // 与原版一致，每秒检查鼠标按下状态，超时后补发释放事件。
-                command_.ReleaseStaleInput();
 
                 if (running_) {
                     NewAccept();
@@ -171,6 +199,7 @@ bool EdoyunServer::StartService()//初始化套接字环境
             }
             });
 
+        watch_.Start();
         // 投递第一次异步接入，调用NewAccept
         if (!NewAccept()) {
             StopService();
@@ -220,9 +249,10 @@ void EdoyunServer::StopService()//关闭的顺序 可以看看
         maintenance_.join();
     }
 
+    watch_.Stop();
+
     // 等业务线程退出。
     pool_.Stop();
-    command_.ReleaseStaleInput(true);
 
     // 保留 IOCP 工作者，直到在途操作全部回收。
     {
@@ -288,14 +318,14 @@ bool EdoyunServer::NewAccept()//准备一个 IoContext 和一个空套接字，�
     }
 
     IoContext* context = new IoContext(Operation::Accept);
-    context->accepted = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+    context->accepted = ::WSASocketW(address_.ss_family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
 
     if (context->accepted == INVALID_SOCKET) {
         delete context;
         return false;
     }
 
-    const DWORD addressLength = sizeof(sockaddr_in) + 16;
+    const DWORD addressLength = static_cast<DWORD>(addressLength_) + 16;
     DWORD bytesReceived = 0;
     ++pending_;
     acceptPending_ = true;
@@ -324,7 +354,7 @@ bool EdoyunServer::NewAccept()//准备一个 IoContext 和一个空套接字，�
 
 //------------------------------------------单独的一个client类--------------------------------------------------------------------------------------
 EdoyunClient::EdoyunClient(EdoyunServer* server, SOCKET socket)
-    : server_(server), socket_(socket), activity_(::GetTickCount64())
+    : server_(server), socket_(socket), tls_(server->tls_, true), activity_(::GetTickCount64())
 {
 }
 
@@ -351,6 +381,7 @@ void EdoyunClient::CloseLocked()
 
     const SOCKET socket = socket_;
     socket_ = INVALID_SOCKET;
+    open_ = false;
     ::shutdown(socket, SD_BOTH);
     ::closesocket(socket);
 
@@ -371,7 +402,7 @@ void EdoyunServer::Forget(EdoyunClient* client)
 bool EdoyunClient::Recv()//Recv()和 NewAccept() 几乎一模一样：准备一个 IoContext 快递箱 + 缓冲区，调用 WSARecv 交给 Windows 内核去异步等数据
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (socket_ == INVALID_SOCKET || !server_->running_) {
+    if (socket_ == INVALID_SOCKET || finished_ || !server_->running_) {
         return false;
     }
 
@@ -443,6 +474,41 @@ bool EdoyunClient::Send(const CPacket& packet)
         return false;
     }
 
+    try { *data = tls_.Encrypt(*data); }
+    catch (...) { CloseLocked(); return false; }
+    return EnqueueLocked(data);
+}
+
+bool EdoyunClient::TrySendControl(const CPacket& packet)
+{
+    auto data = std::make_shared<std::string>(packet.Data());
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (socket_ == INVALID_SOCKET || finished_ || !server_->running_ ||
+        queued_ + data->size() > 64 * 1024)
+        return false;
+    try { *data = tls_.Encrypt(*data); }
+    catch (...) { CloseLocked(); return false; }
+    return EnqueueLocked(data);
+}
+
+bool EdoyunClient::WaitLiveWritable()
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    return space_.wait_for(lock, std::chrono::milliseconds(1500), [this] {
+        return socket_ == INVALID_SOCKET || sends_.empty();
+    }) && socket_ != INVALID_SOCKET && !finished_ && server_->running_;
+}
+
+void EdoyunClient::SetVideoSendBuffer()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    constexpr int size = 64 * 1024;
+    if (socket_ != INVALID_SOCKET)
+        setsockopt(socket_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&size), sizeof(size));
+}
+
+bool EdoyunClient::EnqueueLocked(const std::shared_ptr<std::string>& data)
+{
     const bool idle = sends_.empty();
     sends_.push_back(data);
     queued_ += data->size();
@@ -559,38 +625,67 @@ void EdoyunServer::Complete(IoContext* context, DWORD bytes, DWORD error)//负�
     client->activity_ = ::GetTickCount64();
 
     if (context->operation == Operation::Recv) {
-        client->received_.append(context->data->data(), bytes);
-
-        CPacket packet;
-        std::size_t used = 0;
-        const auto result = CPacket::Parse(client->received_.data(), client->received_.size(), packet, used);
-
-        if (result == Protocol::ParseResult::Invalid ||
-            client->received_.size() > Protocol::MaxPayload + 10) {
+        auto& buffer = client->received_;
+        try {
+            std::string outgoing, plaintext;
+            {
+                std::lock_guard<std::mutex> lock(client->mutex_);
+                if (!client->open_) return;
+                client->tls_.Feed(context->data->data(), bytes, outgoing, plaintext);
+                if (!outgoing.empty() &&
+                    !client->EnqueueLocked(std::make_shared<std::string>(std::move(outgoing))))
+                    return;
+            }
+            buffer += plaintext;
+        }
+        catch (...) {
             client->Close();
             return;
         }
+        std::size_t offset = 0;
+        while (offset < buffer.size()) {
+            const auto* data = buffer.data() + offset;
+            const auto available = buffer.size() - offset;
+            if (available < 8)
+                break;
+            const auto command = Protocol::U16(data + 6);
+            const bool watch = client->role_ != EdoyunClient::Role::Initial ||
+                               command == WatchWire::OpenControl || command == WatchWire::AttachVideo;
+            const auto limit = command == WatchWire::AuthorizedRequest ? std::size_t(65536) :
+                watch || command == WatchWire::Shutdown || command == WatchWire::Restart ||
+                command == WatchWire::CheckPairing ? WatchWire::MaxClientPayload : Protocol::MaxPayload;
+            if (Protocol::U32(data + 2) > limit + 4) {
+                client->Close();
+                return;
+            }
 
-        if (result == Protocol::ParseResult::Incomplete) {
-            client->Recv();
-            return;
+            CPacket packet;
+            std::size_t used = 0;
+            const auto result = CPacket::Parse(data, available, packet, used);
+            if (result == Protocol::ParseResult::Invalid) {
+                client->Close();
+                return;
+            }
+            if (result == Protocol::ParseResult::Incomplete)
+                break;
+
+            offset += used;
+            if (watch) {
+                if (!watch_.Handle(client, packet)) {
+                    client->Close();
+                    return;
+                }
+            } else {
+                if (offset != buffer.size() || !pool_.DispatchWorker([this, client, packet] {
+                    Process(client, packet);
+                })) {
+                    client->Close();
+                }
+                return;
+            }
         }
-
-        if (used != client->received_.size()) {
-            client->Close();
-            return;
-        }
-
-        client->received_.clear();
-        //***************业务线程池逻辑**************
-        const bool submitted = pool_.DispatchWorker(
-            [this, client, packet] {
-                Process(client, packet);//注意 process写在这里
-            });
-
-        if (!submitted) {
-            client->Close();
-        }
+        buffer.erase(0, offset);
+        client->Recv();
     }else if (context->operation == Operation::Send) {//分支3：当前包没有发完 就按照偏移继续发送
         std::lock_guard<std::mutex> lock(client->mutex_);
 
@@ -628,9 +723,34 @@ void EdoyunServer::Process(std::shared_ptr<EdoyunClient> client,CPacket packet)/
     }
     DWORD error = ERROR_SUCCESS;
     try {
-        error = command_.ExcuteCommand(packet,[client](const CPacket& response) {//前面是要处理的请求，后面参数是回包函数
+        if (packet.sCmd == WatchWire::AuthorizedRequest) {
+            if (packet.strData.size() < 18 || !WatchWire::IsFileCommand(Protocol::U16(packet.strData.data() + 16))) {
+                error = ERROR_INVALID_DATA;
+            } else {
+                const auto pairing = packet.strData.substr(0, WatchWire::TokenSize);
+                packet.sCmd = Protocol::U16(packet.strData.data() + 16);
+                packet.strData.erase(0, 18);
+                if (!watch_.Authorize(pairing))
+                    error = WatchWire::PairingRejected;
+                else
+                    error = command_.ExcuteCommand(packet, [client](const CPacket& response) { return client->Send(response); });
+            }
+        } else if (WatchWire::IsFileCommand(packet.sCmd)) {
+            // Never execute the legacy unauthenticated file endpoints.
+            error = WatchWire::PairingRejected;
+        } else if (packet.sCmd == WatchWire::CheckPairing) {
+            error = watch_.Authorize(packet.strData) ? ERROR_SUCCESS : WatchWire::PairingRejected;
+            if (error == ERROR_SUCCESS && !client->Send(CPacket(packet.sCmd)))
+                return;
+        } else if (packet.sCmd == WatchWire::Shutdown || packet.sCmd == WatchWire::Restart) {
+            error = watch_.RequestPowerAction(packet.strData, packet.sCmd == WatchWire::Restart);
+            if (error == ERROR_SUCCESS && !client->Send(CPacket(packet.sCmd)))
+                return;
+        } else {
+            error = command_.ExcuteCommand(packet,[client](const CPacket& response) {//前面是要处理的请求，后面参数是回包函数
                 return client->Send(response);
-        });
+            });
+        }
     }
     catch (const std::invalid_argument&) {
         error = ERROR_INVALID_DATA;

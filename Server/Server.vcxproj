@@ -29,7 +29,6 @@
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
-    <UseOfMfc>Static</UseOfMfc>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
   </PropertyGroup>
@@ -45,25 +44,27 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="WatchServer.cpp" />
+    <ClCompile Include="DesktopCapture.cpp" />
+    <ClCompile Include="..\Common\H264Codec.cpp" />
+    <ClCompile Include="..\Common\Tls.cpp" />
     <ClCompile Include="Command.cpp" />
     <ClCompile Include="EdoyunServer.cpp" />
     <ClCompile Include="EdoyunThread.cpp" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="LockDialog.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="WatchServer.h" />
+    <ClInclude Include="..\Common\Tls.h" />
+    <ClInclude Include="AdaptiveBitrate.h" />
+    <ClInclude Include="DesktopCapture.h" />
+    <ClInclude Include="..\Common\H264Codec.h" />
+    <ClInclude Include="..\Common\WatchProtocol.h" />
     <ClInclude Include="Command.h" />
-    <ClInclude Include="LockDialog.h" />
-    <ClInclude Include="resource.h" />
     <ClInclude Include="EdoyunServer.h" />
     <ClInclude Include="EdoyunThread.h" />
     <ClInclude Include="..\Common\Packet.h" />
     <ClInclude Include="..\Common\WinUtil.h" />
-  </ItemGroup>
-  <ItemGroup>
-    <ResourceCompile Include="Server.rc">
-      <AdditionalOptions>/c65001 %(AdditionalOptions)</AdditionalOptions>
-    </ResourceCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
